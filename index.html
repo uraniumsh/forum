@@ -448,8 +448,8 @@
   <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/11.0.1/firebase-app.js";
     import {
-      getFirestore, doc, getDoc, setDoc, updateDoc
-    } from "https://www.gstatic.com/firebasejs/11.0.1/firebase-firestore.js";
+  getFirestore, doc, getDoc, setDoc, updateDoc, collection, addDoc
+} from "https://www.gstatic.com/firebasejs/11.0.1/firebase-firestore.js";
 
     const firebaseConfig = {
       apiKey: "AIzaSyB6Jj3SLC5I0seRbGvXXAHau0nWRnsj98U",
@@ -555,6 +555,20 @@
     });
 
     // RETIRAR (valida en atm_codes y suma al efectivo físico `cash`)
+        // Helper para avisar a trabajo.html que cambió tu efectivo
+    async function notifyWorkApp(phone, type, amount, newCash) {
+      await addDoc(collection(db, 'cash_events'), {
+        phone,
+        type, // 'withdrawal' (retiro) | 'deposit' (consignación)
+        amount: Number(amount),
+        newCash: Number(newCash),
+        source: 'cajero',
+        read: false,
+        createdAt: Date.now()
+      });
+    }
+
+    // RETIRAR (valida en atm_codes, suma a `cash` y avisa a trabajo.html)
     formW.addEventListener('submit', async (e) => {
       e.preventDefault();
       const phone = document.getElementById('w-phone').value.replace(/\D/g, '');
@@ -563,6 +577,134 @@
         showToast('CELULAR O CÓDIGO INVÁLIDO');
         return;
       }
+
+      const btn = document.getElementById('btn-w-submit');
+      btn.disabled = true;
+      btn.textContent = 'VALIDANDO...';
+
+      try {
+        const ref = doc(db, 'atm_codes', code);
+        const snap = await getDoc(ref);
+        if (!snap.exists()) {
+          showToast('CÓDIGO NO EXISTE');
+          return;
+        }
+        const data = snap.data();
+        if (data.phone !== phone) {
+          showToast('EL CÓDIGO NO PERTENECE A ESE CELULAR');
+          return;
+        }
+        if (data.status !== 'active') {
+          showToast('ESTE CÓDIGO YA FUE USADO');
+          return;
+        }
+        if (Date.now() > Number(data.expiresAt || 0)) {
+          await updateDoc(ref, { status: 'expired' });
+          showToast('EL CÓDIGO ESTÁ VENCIDO');
+          return;
+        }
+
+        // 1. Marcar código como usado
+        await updateDoc(ref, { status: 'used', usedAt: Date.now() });
+
+        // 2. Sumar el dinero retirado al efectivo físico (cash) de la cuenta
+        const accRef = doc(db, 'accounts', phone);
+        const accSnap = await getDoc(accRef);
+        let newCash = Number(data.amount || 0);
+        if (accSnap.exists()) {
+          const acc = accSnap.data();
+          newCash = +(Number(acc.cash || 0) + Number(data.amount || 0)).toFixed(2);
+          await updateDoc(accRef, {
+            cash: newCash,
+            lastCashEvent: {
+              type: 'withdrawal',
+              amount: Number(data.amount || 0),
+              at: Date.now()
+            }
+          });
+        }
+
+        // 3. Emitir evento en tiempo real para trabajo.html
+        await notifyWorkApp(phone, 'withdrawal', data.amount, newCash);
+
+        animateBill('dispense', data.amount);
+        showReceipt('RETIRO CON CÓDIGO', phone, data.amount, newCash);
+        formW.reset();
+        showToast('RETIRO EXITOSO');
+      } catch (err) {
+        console.error(err);
+        showToast('ERROR DE CONEXIÓN');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'VALIDAR Y RETIRAR';
+      }
+    });
+
+    // CONSIGNAR (verifica efectivo real `cash`, descuenta y avisa a trabajo.html)
+    formD.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const phone = dPhoneInput.value.replace(/\D/g, '');
+      const amount = parseFloat(document.getElementById('d-amount').value);
+      if (phone.length !== 10 || isNaN(amount) || amount <= 0) {
+        showToast('DATOS INVÁLIDOS');
+        return;
+      }
+
+      const btn = document.getElementById('btn-d-submit');
+      btn.disabled = true;
+      btn.textContent = 'VERIFICANDO...';
+
+      try {
+        const accRef = doc(db, 'accounts', phone);
+        const snap = await getDoc(accRef);
+        if (!snap.exists()) {
+          showToast('ESA CUENTA LUKA NO EXISTE');
+          return;
+        }
+        const acc = snap.data();
+        const currentCash = Number(acc.cash || 0);
+
+        if (amount > currentCash) {
+          cashVal.textContent = formatMoney(currentCash);
+          cashBar.style.display = 'flex';
+          showToast(`NO TIENES EFECTIVO SUFICIENTE (${formatMoney(currentCash)})`);
+          return;
+        }
+
+        const newCash = +(currentCash - amount).toFixed(2);
+        acc.cash = newCash;
+        acc.balance = +(Number(acc.balance || 0) + amount).toFixed(2);
+        acc.lastCashEvent = {
+          type: 'deposit',
+          amount,
+          at: Date.now()
+        };
+        acc.movements = Array.isArray(acc.movements) ? acc.movements : [];
+        acc.movements.unshift({
+          title: 'CONSIGNACIÓN EN CAJERO',
+          meta: 'EFECTIVO',
+          amount,
+          type: 'in'
+        });
+
+        await setDoc(accRef, acc);
+
+        // Emitir evento en tiempo real para trabajo.html
+        await notifyWorkApp(phone, 'deposit', amount, newCash);
+
+        cashVal.textContent = formatMoney(newCash);
+        animateBill('deposit', amount);
+        showReceipt('CONSIGNACIÓN', phone, amount, newCash);
+        document.getElementById('d-amount').value = '';
+        showToast('CONSIGNACIÓN EXITOSA');
+      } catch (err) {
+        console.error(err);
+        showToast('ERROR AL CONSIGNAR');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'CONSIGNAR EFECTIVO';
+      }
+    });
 
       const btn = document.getElementById('btn-w-submit');
       btn.disabled = true;
